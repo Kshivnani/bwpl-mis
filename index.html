@@ -2791,6 +2791,7 @@ let gmAcsrSpFilter = '';
 let gmAcsrSortBy = 'last3';
 let gmAcsrSortDir = 'desc';
 let gmAcsrLastGroupList = [];
+const DISPATCH_DATA_VERSION = 'v8-fullsheet';
 let savedReports = JSON.parse(localStorage.getItem('bwplReports') || '{}');
 
 // BWPL products for compliance
@@ -2835,7 +2836,7 @@ function initApp() {
   renderHistory();
 
   // Version key — bump this whenever parse format changes to force re-upload
-  const DATA_VERSION = 'v5-pendingfix';
+  const DATA_VERSION = DISPATCH_DATA_VERSION;
   const savedVersion = localStorage.getItem('bwplDataVersion');
 
   // Try loading saved dispatch data
@@ -2847,10 +2848,11 @@ function initApp() {
     document.getElementById('dataStatus').innerHTML = `<span style="color:var(--success)">✅ ${dispatchData.length} dispatch rows loaded from saved data.</span>`;
   } else if (saved && savedVersion !== DATA_VERSION) {
     // Stale data — clear ALL bwpl keys and ask user to re-upload
-    Object.keys(localStorage).filter(k => k.startsWith('bwpl')).forEach(k => localStorage.removeItem(k));
+    localStorage.removeItem('bwplDispatch');
+    localStorage.removeItem('bwplDataVersion');
     dispatchData = [];
-    showToast('⚠️ Data format updated — please re-upload POS file', true);
-    document.getElementById('dataStatus').innerHTML = `<span style="color:var(--spark)">⚠️ Data updated (v5). Please re-upload POS Excel file from Setup page.</span>`;
+    showToast('⚠️ Data format updated — please click Sync', true);
+    document.getElementById('dataStatus').innerHTML = `<span style="color:var(--spark)">⚠️ Data format updated. Please click Sync.</span>`;
   }
 
   // Auto-sync Wire Rod sheet every 2 minutes. Only fires if we already have a
@@ -3073,6 +3075,12 @@ function normalizeType(val) {
   return v;
 }
 
+// "12,500", "₹ 5,00,000" -> number (plain parseFloat would stop at the first comma)
+function sheetNum(v) {
+  if (typeof v === 'number') return v;
+  return parseFloat(String(v == null ? '' : v).replace(/₹|Rs\.?|,|\s/gi, '')) || 0;
+}
+
 function parseDispatchRows(rows) {
   // Row 5 (index 5) is header, data from row 6 (index 6)
   dispatchData = [];
@@ -3081,38 +3089,44 @@ function parseDispatchRows(rows) {
     // Skip only truly empty rows. Sr No is sometimes auto-filled late (after "Task Done"
     // flag is set upstream), so a blank Sr No alone should NOT drop a valid order —
     // fall back to SO No / Party Name so today's pending orders don't silently vanish.
-    if (!r[1] && !r[2] && !(r[3] || '').trim()) continue;
+    if (!r[1] && !r[2] && !String(r[3] || '').trim()) continue;
     dispatchData.push({
       srNo: r[1] || r[2] || ('TEMP-' + i), // fallback when Sr No hasn't been auto-filled yet
       soNo: r[2],
-      party: (r[3] || '').trim(),
+      party: String(r[3] || '').trim(),
       location: r[4],
       product: normalizeType(r[9]), // Column J "TYPE" only — normalized
       productF: r[5] || '',
       size: r[6],
-      qty: (parseFloat(r[38]) || 0) / 1000, // column AM "Quantity" is in KGS -> convert to MT (used everywhere as Qty MT)
+      qty: sheetNum(r[38]) / 1000, // column AM "Quantity" is in KGS -> convert to MT (used everywhere as Qty MT)
       productDetail: r[8],
       type: r[9],
-      price: parseFloat(r[10]) || 0,
+      price: sheetNum(r[10]),
       gstType: r[11],
       unit: r[12],
       provisionalDate: formatDateDDMMYYYY(r[13]),
       freightType: r[14],
       status: r[30],
-      gstAmount: parseFloat(r[34]) || 0,
-      billAmount: parseFloat(r[35]) || 0, // column AJ "Bill amount (with GST)" only — rows with no bill generated yet are excluded from value totals (their qty still counts, just value = 0) until Accounts finalizes the GST bill.
-      billPending: !parseFloat(r[35]), // true = bill not yet generated for this dispatch
+      gstAmount: sheetNum(r[34]),
+      billAmount: sheetNum(r[35]), // column AJ "Bill amount (with GST)" only — rows with no bill generated yet are excluded from value totals (their qty still counts, just value = 0) until Accounts finalizes the GST bill.
+      billPending: !sheetNum(r[35]), // true = bill not yet generated for this dispatch
       invoiceNo: r[37],
       transporter: r[40],
       salesPerson: r[61],
       dispatchDate: formatDateDDMMYYYY(r[62]),
-      plannedQty: parseFloat(r[7]) || 0, // column H "Qty (MT)" - planned/provisional quantity
+      plannedQty: sheetNum(r[7]), // column H "Qty (MT)" - planned/provisional quantity
       truckOutTime: r[19] || '',
       truckOutDate: formatTruckOutDateDDMMYYYY(r[19]) // date-only (dd-mm-yyyy) parsed from Truck Out Time (col T, which Sheets API renders as US-format M/D/YYYY) — used as a fallback so a dispatch shows up on Dashboard as soon as the truck leaves, even if Dispatch Date (col BK) hasn't been filled yet by the Dispatch Team
     });
   }
-  localStorage.setItem('bwplDispatch', JSON.stringify(dispatchData));
-  localStorage.setItem('bwplDataVersion', 'v7-datefmt-fix');
+  try {
+    localStorage.setItem('bwplDispatch', JSON.stringify(dispatchData));
+    localStorage.setItem('bwplDataVersion', DISPATCH_DATA_VERSION);
+  } catch (e) {
+    // Browser storage full: keep working from memory
+    localStorage.removeItem('bwplDispatch');
+    console.warn('Dispatch cache not saved:', e.message);
+  }
   refreshDashboard();
   // Group/Company Master (Actual, M1, M2, M3 qty columns) is computed from
   // dispatchData but was never re-rendered after a sync — only on page
@@ -3165,7 +3179,7 @@ async function syncForecastSheet() {
                       || meta.sheets?.find(s => s.properties.title === 'ACSR 26-27');
 
     // PC Wire — fetch up to col O (July forecast is in col O)
-    const range = encodeURIComponent(sheetName + '!A1:O3000');
+    const range = encodeURIComponent(sheetName + '!A:O');
     const dataRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${FORECAST_SHEET_ID}/values/${range}`, {
       headers: { Authorization: 'Bearer ' + token }
     });
@@ -3176,7 +3190,7 @@ async function syncForecastSheet() {
 
     // ACSR 26-27 — fetch up to col I (July forecast = col I, "ACSR Target Jul-26")
     if (acsrSheetObj) {
-      const acsrRange = encodeURIComponent(acsrSheetObj.properties.title + '!A1:I3000');
+      const acsrRange = encodeURIComponent(acsrSheetObj.properties.title + '!A:I');
       const acsrRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${FORECAST_SHEET_ID}/values/${acsrRange}`, {
         headers: { Authorization: 'Bearer ' + token }
       });
@@ -3220,7 +3234,7 @@ function parseForecastData(rows) {
   // O(14)=Demand Forecast Target For Aug-26  ← August — do NOT use
   // There is NO June forecast/target column in this sheet.
   forecastMap = {};
-  const safe = v => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
+  const safe = v => sheetNum(v);
   for (let i = 4; i < rows.length; i++) {
     const r = rows[i];
     if (!r[0] || !String(r[0]).trim()) continue;
@@ -3247,7 +3261,7 @@ function parseForecastData(rows) {
 // There is NO June forecast/target column in ACSR sheet either.
 function parseAcsrForecastData(rows) {
   acsrForecastMap = {};
-  const safe = v => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
+  const safe = v => sheetNum(v);
   for (let i = 4; i < rows.length; i++) {
     const r = rows[i];
     if (!r[0] || !String(r[0]).trim()) continue;
@@ -7057,7 +7071,7 @@ async function syncWireRodSheet() {
     const meta = await metaRes.json();
     const sheetObj = meta.sheets?.find(s => String(s.properties.sheetId) === WR_SHEET_GID);
     const sheetName = sheetObj ? sheetObj.properties.title : 'WR Rod Data';
-    const range = encodeURIComponent(sheetName + '!A1:BA5000');
+    const range = encodeURIComponent(sheetName + '!A:BA');
     const dataRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${WR_SHEET_ID}/values/${range}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`, {
       headers: { Authorization: 'Bearer ' + token }
     });
@@ -7442,7 +7456,7 @@ async function syncAppsData() {
       if (!obj) throw new Error('Tab (gid ' + src.gid + ') nahi mila');
       sheetName = obj.properties.title;
     }
-    const range = encodeURIComponent(sheetName + '!' + (src.range || 'A1:Z5000'));
+    const range = encodeURIComponent(sheetName + '!' + (src.range || 'A:ZZ'));
     const render = src.valueRender ? '?valueRenderOption=' + src.valueRender : '';
     const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${src.spreadsheetId}/values/${range}${render}`, {
       headers: { Authorization: 'Bearer ' + token }
@@ -11190,21 +11204,35 @@ async function syncFromGoogleSheet() {
 
     if (!sheetName) throw new Error('Dispatch sheet (GID: ' + SHEET_GID + ') not found');
 
-    const range = encodeURIComponent(sheetName + '!A1:BQ20000');
+    // Whole tab (no row/column cap). Read twice: formatted text (dates, names, codes)
+    // and raw values, so numbers like "12,500" or "₹5,00,000" are not truncated.
+    const range = encodeURIComponent("'" + sheetName.replace(/'/g, "''") + "'");
     const dataUrl = `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${range}`;
-    const dataRes = await fetch(dataUrl, {
-      headers: { Authorization: 'Bearer ' + googleAccessToken }
-    });
+    const auth_ = { headers: { Authorization: 'Bearer ' + googleAccessToken } };
+    const [dataRes, rawRes] = await Promise.all([
+      fetch(dataUrl, auth_),
+      fetch(dataUrl + '?valueRenderOption=UNFORMATTED_VALUE', auth_)
+    ]);
 
-    if (!dataRes.ok) {
-      const err = await dataRes.json();
-      throw new Error(err.error?.message || 'Data fetch failed');
+    for (const res of [dataRes, rawRes]) {
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error?.message || 'Data fetch failed');
+      }
     }
 
-    const json = await dataRes.json();
-    const rows = json.values || [];
+    const rows = (await dataRes.json()).values || [];
+    const rawRows = (await rawRes.json()).values || [];
 
     if (rows.length < 7) throw new Error('No data found in sheet (rows < 7)');
+
+    // Numeric columns H, K, AI, AJ, AM come from the raw read
+    for (let i = 6; i < rows.length; i++) {
+      for (const c of [7, 10, 34, 35, 38]) {
+        const v = rawRows[i] && rawRows[i][c];
+        if (typeof v === 'number') rows[i][c] = v;
+      }
+    }
 
     parseDispatchRows(rows);
 
@@ -11217,7 +11245,7 @@ async function syncFromGoogleSheet() {
         const meta2 = await metaRes2.json();
         const masterObj = meta2.sheets?.find(s => s.properties.title.toLowerCase().includes('master'));
         if (masterObj) {
-          const masterRange = encodeURIComponent(masterObj.properties.title + '!A1:J2000');
+          const masterRange = encodeURIComponent(masterObj.properties.title + '!A:J');
           const masterRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${masterRange}`, {
             headers: { Authorization: 'Bearer ' + googleAccessToken }
           });
@@ -11238,6 +11266,15 @@ async function syncFromGoogleSheet() {
     if (status) status.innerHTML = `<span style="color:var(--success)">✅ ${dispatchData.length} rows synced from Google Sheet — ${now}</span>`;
     document.getElementById('dataStatus').innerHTML = `<span style="color:var(--success)">✅ Live sync: ${dispatchData.length} rows. Last sync: ${now}</span>`;
     showToast('✅ Google Sheet synced! ' + dispatchData.length + ' rows loaded');
+
+    // Other live sheets
+    await Promise.allSettled([syncForecastSheet(), syncWireRodSheet()]);
+
+    // Finance / Supply: drop cached reads; reload now if open, else on next visit
+    FX_RAW.at = 0;
+    SX_RAW.at = 0;
+    if (document.getElementById('page-finance')?.classList.contains('active')) loadFinance(true); else FX = null;
+    if (document.getElementById('page-supply')?.classList.contains('active')) loadSupply(true); else SX = null;
 
   } catch(e) {
     if (status) status.innerHTML = `<span style="color:var(--danger)">❌ ${e.message}</span>`;
